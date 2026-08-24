@@ -1,4 +1,4 @@
-# gpb
+# gpb : Google Photos Backup
 
 [Français](README.md) | [English](README.en.md)
 
