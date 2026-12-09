@@ -23,7 +23,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from . import __version__
+from . import __version__, gmail_auth
 from . import auth as oauth
 from .config import discover, load, write_config
 from .db import Database
@@ -43,6 +43,8 @@ app = typer.Typer(help="Archive locale fiable pour Google Photos.")
 auth_app = typer.Typer(help="Configurer et contrôler l'authentification OAuth.")
 picker_app = typer.Typer(help="Télécharger une sélection explicite via Google Photos Picker.")
 takeout_app = typer.Typer(help="Contrôler, importer et réconcilier des archives Google Takeout.")
+gmail_app = typer.Typer(help="OAuth Gmail local en lecture seule, indépendant de Photos.")
+app.add_typer(gmail_app, name="gmail")
 app.add_typer(auth_app, name="auth")
 app.add_typer(picker_app, name="picker")
 app.add_typer(takeout_app, name="takeout")
@@ -184,6 +186,89 @@ def auth_status(
     with activity:
         result = oauth.status(_root(library))
     _emit(result, json_output)
+
+
+def _gmail_run(action: Any, as_json: bool = False) -> None:
+    try:
+        result = action()
+    except (Exception, KeyboardInterrupt) as error:
+        _emit(gmail_auth.safe_error(error), as_json)
+        raise typer.Exit(1) from None
+    _emit(result, as_json)
+    if result["status"] not in {
+        "absent",
+        "locally_valid",
+        "expired_refreshable",
+        "login_completed",
+        "ok",
+        "logged_out",
+    }:
+        raise typer.Exit(1)
+
+
+@gmail_app.command("login")
+def gmail_login(
+    no_browser: Annotated[
+        bool, typer.Option("--no-browser", help="Afficher l'URL pour WSL.")
+    ] = False,
+    progress: Annotated[bool, typer.Option("--progress/--no-progress")] = True,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Consentement explicite Gmail readonly (180 s maximum, Linux)."""
+    if no_browser and json_output:
+        _emit({"status": "error", "error": "interactive_url_requires_text"}, True)
+        raise typer.Exit(1)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=Console(stderr=True, file=sys.stderr),
+        disable=json_output or not progress,
+    ) as display:
+        task = display.add_task("Préparation OAuth", total=3)
+
+        def phase(completed: int, description: str) -> None:
+            display.update(task, completed=completed, description=description)
+
+        _gmail_run(
+            lambda: gmail_auth.login(no_browser=no_browser, show_url=not json_output, phase=phase),
+            json_output,
+        )
+
+
+@gmail_app.command("status")
+def gmail_status(json_output: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """État local uniquement ; aucune requête ni renouvellement."""
+    _gmail_run(gmail_auth.status, json_output)
+
+
+@gmail_app.command("check")
+def gmail_check(
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    progress: Annotated[bool, typer.Option("--progress/--no-progress")] = True,
+) -> None:
+    """Renouveler si nécessaire puis vérifier uniquement GET users/me/profile."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=Console(stderr=True, file=sys.stderr),
+        disable=json_output or not progress,
+    ) as display:
+        task = display.add_task("Préparation Gmail", total=4)
+
+        def phase(completed: int, description: str) -> None:
+            display.update(task, completed=completed, description=description)
+
+        _gmail_run(lambda: gmail_auth.check(phase=phase), json_output)
+
+
+@gmail_app.command("logout")
+def gmail_logout(json_output: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """Supprimer le token local ; aucune révocation chez Google."""
+    _gmail_run(gmail_auth.logout, json_output)
 
 
 def _latest_session(db: Database) -> str:
