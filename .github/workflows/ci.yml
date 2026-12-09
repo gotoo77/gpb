@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_a12:
+        description: Run full Gmail resource benchmarks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14.3"]
+
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.9"
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked --dev
+
+      - name: Environment
+        run: |
+          uv --version
+          uv run --no-sync python --version
+          uv run --no-sync python -c "import sqlite3; print(sqlite3.sqlite_version)"
+
+      - name: Ruff lint
+        run: uv run --no-sync ruff check .
+
+      - name: Ruff format
+        run: uv run --no-sync ruff format --check .
+
+      - name: Mypy production
+        run: uv run --no-sync mypy src
+
+      - name: Mypy production and Gmail experiments
+        env:
+          MYPYPATH: src
+        run: |
+          uv run --no-sync mypy \
+            --explicit-package-bases \
+            src experiments/gmail_p01a
+
+      - name: Photos tests
+        run: uv run --no-sync python -m pytest tests -rs
+
+      - name: Gmail experimental tests
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_a12 && matrix.python == '3.14.3') }}
+        run: |
+          uv run --no-sync python -m pytest \
+            experiments/gmail_p01a -rs
+
+      - name: Gmail full tests including A12
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_a12 && matrix.python == '3.14.3' }}
+        env:
+          GPB_A12: "1"
+        run: |
+          uv run --no-sync python -c 'import shutil, tempfile; assert shutil.disk_usage(tempfile.gettempdir()).free >= 8 * 1024**3, "Insufficient disk space for A12"'
+
+          uv run --no-sync python -m pytest \
+            experiments/gmail_p01a -rs -s \
+            --junitxml=/tmp/gpb-a12-results.xml
+
+          uv run --no-sync python -c 'import xml.etree.ElementTree as ET; root = ET.parse("/tmp/gpb-a12-results.xml"); assert not root.findall(".//skipped"), "A12 campaign contains skipped tests"'
+
+      - name: Build package
+        if: matrix.python == '3.12'
+        run: uv build
+
+      - name: CLI smoke test
+        run: uv run --no-sync gpb --help
+
+      - name: Check tracked files remain unchanged
+        run: git diff --exit-code
