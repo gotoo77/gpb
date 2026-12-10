@@ -28,11 +28,14 @@ from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
+from . import explorer_attachments as attachment_tools
+from .explorer_render import RICH_TAGS, render_preference, safe_attributes
 from .explorer_storage import (
     address_filter,
     register_storage_functions,
     storage_filter,
 )
+from .explorer_ux import ContactCache, MailSelection
 
 PAGE = 50
 RAW_LIMIT = 32 * 1024**2
@@ -62,6 +65,8 @@ CREATE VIRTUAL TABLE photo_fts USING fts5(name,description,metadata,content='',
  tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE operation(id TEXT,command TEXT,started TEXT,finished TEXT,result TEXT);
 """
+SCHEMA += attachment_tools.SCHEMA
+
 ORG = """
 CREATE TABLE IF NOT EXISTS tags(kind TEXT,id TEXT,tag TEXT,PRIMARY KEY(kind,id,tag));
 CREATE TABLE IF NOT EXISTS flags(kind TEXT,id TEXT,favorite INTEGER DEFAULT 0,
@@ -220,7 +225,7 @@ def snapshot(root: Path, kind: str) -> Iterator[sqlite3.Connection]:
 
 
 class SafeHTML(HTMLParser):
-    """Allow only inert formatting; no attributes, links, images, CSS, or active content."""
+    """Allow only inert formatting; optional constrained presentation attributes."""
 
     TAGS = frozenset(
         (
@@ -267,8 +272,9 @@ class SafeHTML(HTMLParser):
     )
     VOID = frozenset(("br", "hr"))
 
-    def __init__(self) -> None:
+    def __init__(self, *, rich: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self.rich = rich
         self.out: list[str] = []
         self.plain: list[str] = []
         self.hidden: list[str] = []
@@ -279,8 +285,9 @@ class SafeHTML(HTMLParser):
             self.hidden.append(tag)
         if self.hidden:
             return
-        if tag in self.TAGS:
-            self.out.append(f"<{tag}>")
+        if tag in self.TAGS or (self.rich and tag in RICH_TAGS):
+            attributes = safe_attributes(tag, attrs) if self.rich else ""
+            self.out.append(f"<{tag}{attributes}>")
             if tag not in self.VOID:
                 self.stack.append(tag)
             if tag in {"p", "div", "br", "li", "tr", "hr"}:
@@ -312,12 +319,19 @@ class SafeHTML(HTMLParser):
         return "".join(self.plain), "".join(self.out + [f"</{x}>" for x in reversed(self.stack)])
 
 
-def mime_parts(raw: bytes) -> tuple[EmailMessage, str, str, list[tuple[str, bytes]], str]:
+def mime_parts(
+    raw: bytes,
+    *,
+    details: list[tuple[str, str, str, str, int, str]] | None = None,
+    accept_html_render: bool | None = None,
+    plain_view: list[str] | None = None,
+) -> tuple[EmailMessage, str, str, list[tuple[str, bytes]], str]:
     msg = BytesParser(policy=email.policy.default).parsebytes(raw)
     if not isinstance(msg, EmailMessage):
         raise ValueError("MIME non pris en charge")
     texts: list[str] = []
     formatted: list[str] = []
+    plain_parts: list[str] = []
     has_html = False
     attachments: list[tuple[str, bytes]] = []
     warnings: list[str] = []
@@ -352,21 +366,26 @@ def mime_parts(raw: bytes) -> tuple[EmailMessage, str, str, list[tuple[str, byte
                 payload = part.get_payload(decode=True)
                 if isinstance(payload, bytes):
                     attachments.append((str(filename or f"partie-{i}"), payload))
+                    if details is not None:
+                        details.append(attachment_tools.metadata(attachments[-1][0], kind, payload))
                 continue
             value = part.get_content()
             if not isinstance(value, str):
                 continue
             if kind == "text/html":
-                parser = SafeHTML()
+                parser = SafeHTML(rich=accept_html_render is True)
                 parser.feed(value)
                 text, safe = parser.finish()
                 texts.append(text)
                 if not has_html:
                     formatted.clear()
                     has_html = True
+                if accept_html_render is True:
+                    safe = f'<div class="mail-rich">{safe}</div>'
                 formatted.append(safe)
             else:
                 texts.append(value)
+                plain_parts.append(value)
                 if not has_html:
                     formatted.append(f'<pre class="mailtext">{esc(value)}</pre>')
         except (ValueError, LookupError, TypeError, UnicodeError, RecursionError):
@@ -374,6 +393,13 @@ def mime_parts(raw: bytes) -> tuple[EmailMessage, str, str, list[tuple[str, byte
     if msg.defects:
         warnings.append("MIME atypique")
     rendered = "\n".join(formatted)
+    if accept_html_render is False or plain_view is not None:
+        plain = "\n".join(plain_parts or texts)[:INDEX_TEXT_LIMIT]
+        plain_markup = f'<pre class="mailtext">{esc(plain)}</pre>'
+        if plain_view is not None:
+            plain_view.append(plain_markup)
+        if accept_html_render is False:
+            rendered = plain_markup
     if len(rendered) > 4 * INDEX_TEXT_LIMIT:
         rendered = '<pre class="mailtext">' + esc("\n".join(texts)[:INDEX_TEXT_LIMIT]) + "</pre>"
         warnings.append("Aperçu tronqué ; original EML disponible")
@@ -434,8 +460,11 @@ def index_mail(root: Path, target: sqlite3.Connection) -> None:
             labels = [str(x) for x in labels if isinstance(x, str)]
             subject = sender = recipient = text = filenames = warning = ""
             attachments = 0
+            details: list[tuple[str, str, str, str, int, str]] = []
             try:
-                msg, text, _, parts, warning = mime_parts(mail_bytes(root, path, sha, row["size"]))
+                msg, text, _, parts, warning = mime_parts(
+                    mail_bytes(root, path, sha, row["size"]), details=details
+                )
                 subject, sender, recipient = (
                     text_header(msg, name) for name in ("Subject", "From", "To")
                 )
@@ -448,6 +477,8 @@ def index_mail(root: Path, target: sqlite3.Connection) -> None:
                     text = text[:INDEX_TEXT_LIMIT]
                     warning += "; Texte indexé partiellement"
             except (OSError, ValueError, UnicodeError, RecursionError) as error:
+                details.clear()
+                attachments = 0
                 warning = f"EML non indexé ({type(error).__name__})"
             if "labelIds" not in metadata:
                 warning += "; Libellés non observés"
@@ -480,6 +511,10 @@ def index_mail(root: Path, target: sqlite3.Connection) -> None:
                 "INSERT INTO mail_fts(rowid,subject,sender,recipient,body,filenames) "
                 "VALUES(?,?,?,?,?,?)",
                 (cursor.lastrowid, subject, sender, recipient, text, filenames),
+            )
+            target.executemany(
+                "INSERT INTO mail_attachment VALUES(?,?,?,?,?,?,?,?)",
+                ((key, i, *record) for i, record in enumerate(details)),
             )
             indexed += 1
             if indexed % 500 == 0 or indexed == total:
@@ -581,6 +616,8 @@ def search_sql(
     terms: list[str] = []
     args: list[Any] = []
     clauses = ["t.latest=1"] if kind == "mail" else ["1=1"]
+    attachment_clauses: list[str] = []
+    attachment_args: list[str] = []
     for word in shlex.split(query):
         if ":" not in word:
             if word:
@@ -601,6 +638,18 @@ def search_sql(
                 + ":"
                 + fts_term(value)
             )
+        elif kind == "mail" and field in {"attachment", "filename"}:
+            if field == "attachment":
+                if value not in attachment_tools.FAMILIES:
+                    raise ValueError("Famille de pièce jointe inconnue")
+                attachment_clauses.append("a.family=?")
+                attachment_args.append(value)
+            else:
+                ext = value.lower().lstrip(".")
+                if not re.fullmatch(r"[a-z0-9]{1,16}", ext):
+                    raise ValueError("Extension invalide")
+                attachment_clauses.append("a.extension=?")
+                attachment_args.append(ext)
         elif field in {"before", "after"}:
             parsed = datetime.strptime(value, "%Y-%m-%d").date().isoformat()
             clauses.append("t.date != '' AND t.date " + ("< ?" if field == "before" else ">= ?"))
@@ -660,6 +709,13 @@ def search_sql(
             args.append(argument)
         else:
             raise ValueError(f"Filtre non reconnu : {field}")
+    if attachment_clauses:
+        clauses.append(
+            "EXISTS(SELECT 1 FROM mail_attachment a WHERE a.mail_id=t.id AND "
+            + " AND ".join(attachment_clauses)
+            + ")"
+        )
+        args.extend(attachment_args)
     if terms:
         clauses.append(f"t.rowid IN(SELECT rowid FROM {kind}_fts WHERE {kind}_fts MATCH ?)")
         args.append(" AND ".join(terms))
@@ -708,10 +764,14 @@ class Explorer:
         state = state.absolute()
         check_state_location(state, list(self.roots.values()))
         self.state = private_directory(state)
+        self.accept_html_render = render_preference(self.state)
         self.index = self.state / "index.sqlite3"
         self.org = self.state / "organisation.sqlite3"
         self.token = secrets.token_urlsafe(24)
         self.refresh_lock = threading.Lock()
+        self.mail_selection = MailSelection()
+        self.attachment_selection = MailSelection()
+        self.contact_cache = ContactCache()
         self.thumb_lock = threading.Lock()
         self.status = "Index non construit"
         with contextlib.closing(sqlite3.connect(self.org)) as db:

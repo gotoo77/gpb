@@ -225,7 +225,9 @@ def test_html_and_mime() -> None:
         search_sql("mail", "unknown:test", "", "", False, "date")
 
 
-def test_http_and_export(archive_pair: tuple[Path, Path, Path]) -> None:
+def test_http_and_export(
+    archive_pair: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
     mail, photo, state = archive_pair
     app = Explorer(mail, photo, state)
     app.rebuild()
@@ -354,6 +356,132 @@ def test_http_and_export(archive_pair: tuple[Path, Path, Path]) -> None:
         assert z.read("001/original-été.jpg") == b"fixture-original"
         assert json.loads(z.read("manifest.json"))[0]["sha256"] == digest(b"fixture-original")
         assert "001/metadata.json" in z.namelist()
+    # Exercise selection and reading on two distinct pages without a large fixture.
+    import gphotos_backup.explorer_web as web
+    from gphotos_backup.explorer_ux import index_generation
+
+    original_sources = source_hashes(mail, photo)
+    # Browser policy must not turn a legitimate same-origin POST into Origin: null.
+    status, _, headers = request(base + "mail")
+    assert status == 200 and headers["Referrer-Policy"] == "same-origin"
+    assert request(base + "selection", method="POST", headers={"Origin": "null"})[0] == 403
+    assert request(base + "selection", method="POST")[0] == 403
+    assert (
+        request(base + "selection", method="POST", headers={"Origin": "https://evil.invalid"})[0]
+        == 403
+    )
+    status, page, _ = request(base + "mail?q=larger%3A999M")
+    assert status == 200 and b"Facture guitare" not in page
+    status, page, _ = request(
+        base + "mail?" + urlencode({"q": "larger:999M", "larger": "1", "size_unit": "B"})
+    )
+    assert status == 200 and b"Facture guitare" in page
+    assert b"Retirer larger:1" in page and b"larger:999M" not in page
+
+    with monkeypatch.context() as mp:
+        mp.setattr(web, "PAGE", 1)
+        status, page, _ = request(base + "mail?q=guitare")
+        assert status == 200 and b"mail-workspace" in page and b"Filtres avanc" in page
+        assert b"Page 1/2" in page
+        assert request(base + "contacts")[0] == 200
+        cached = app.contact_cache.entries
+        assert cached and app.contact_cache.get(app) is cached
+        contact_html = request(base + "contacts?q=amazon")[1]
+        assert b"amazon@example.invalid" in contact_html
+        assert b"fixture@example.invalid" not in contact_html
+        with app.connection() as db:
+            sql, args = search_sql("mail", "guitare", "", "", False, "date")
+            ordered = [str(r[0]) for r in db.execute("SELECT t.id " + sql, args)]
+        assert len(ordered) == 2
+        first, second = ordered
+        generation = index_generation(app.index)
+        revision, _, _ = app.mail_selection.view(generation)
+        fields = {
+            "q": "guitare",
+            "sort": "date",
+            "page": "1",
+            "generation": generation,
+            "revision": str(revision),
+            "page_id": first,
+            "ids": first,
+            "open_id": first,
+        }
+        status, _, headers = request(base + "selection", method="POST", data=fields)
+        assert status == 303 and "q=guitare" in headers["Location"]
+        assert "open=" + first in headers["Location"]
+        status, page, _ = request(headers["Location"])
+        assert status == 200 and b"preuve.bin" in page and b"tracker.invalid" not in page
+        assert b"mail-reader" in page
+        assert request(base + "selection", method="POST", data=fields)[0] == 400
+        revision, items, stale = app.mail_selection.view(generation)
+        assert set(items) == {first} and not stale
+        nav = {**fields, "revision": str(revision), "open_id": "", "action": "next"}
+        status, _, headers = request(base + "selection", method="POST", data=nav)
+        assert status == 303 and "page=2" in headers["Location"]
+        revision, _, _ = app.mail_selection.view(generation)
+        save = {
+            **nav,
+            "page": "2",
+            "revision": str(revision),
+            "page_id": second,
+            "ids": second,
+            "action": "save",
+        }
+        assert request(base + "selection", method="POST", data=save)[0] == 303
+        revision, items, stale = app.mail_selection.view(generation)
+        assert set(items) == {first, second} and not stale
+        export = {**save, "revision": str(revision), "action": "export", "batch": "1"}
+        status, data, headers = request(base + "selection", method="POST", data=export)
+        assert status == 200 and "gpb-mails-selection-" in headers["Content-Disposition"]
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            records = json.loads(z.read("manifest.json"))
+            assert {r["id"] for r in records} == {first, second}
+            assert all(digest(z.read(r["file"])) == r["sha256"] for r in records)
+        clear = {**export, "action": "clear"}
+        assert request(base + "selection", method="POST", data=clear)[0] == 303
+        revision, items, _ = app.mail_selection.view(generation)
+        assert not items
+        invalid = {**fields, "revision": str(revision), "page_id": second, "action": "all"}
+        assert request(base + "selection", method="POST", data=invalid)[0] == 400
+        all_rows = {**fields, "revision": str(revision), "action": "all", "open_id": ""}
+        assert request(base + "selection", method="POST", data=all_rows)[0] == 303
+        revision, items, _ = app.mail_selection.view(generation)
+        assert set(items) == {first, second}
+        # A newly published index cannot retarget a basket or ZIP batch silently.
+        import os
+
+        stat = app.index.stat()
+        os.utime(app.index, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        assert app.mail_selection.view(index_generation(app.index))[2]
+        assert app.contact_cache.get(app) is not cached
+        export = {**export, "revision": str(revision)}
+        assert request(base + "selection", method="POST", data=export)[0] == 400
+        assert b"Index actualis" in request(base + "mail?q=guitare")[1]
+        status, _, _ = request(
+            base + "selection", method="POST", data={**export, "action": "clear"}
+        )
+        assert status == 303
+        # When an index rebuild holds the lock, browsing uses the existing generation.
+        with app.refresh_lock:
+            status, page, _ = request(base + "mail?q=guitare&open=" + first)
+            assert status == 200 and b"preuve.bin" in page and b"lecture disponible" in page
+        status, _, headers = request(
+            base + "organize",
+            method="POST",
+            data={
+                "kind": "mail",
+                "id": first,
+                "action": "favorite",
+                "return_workspace": "1",
+                "q": "guitare",
+                "page": "2",
+            },
+        )
+        assert status == 303 and "q=guitare" in headers["Location"]
+        assert "page=2" in headers["Location"] and "open=" + first in headers["Location"]
+        assert digest(app.index.read_bytes()) == original_index
+        assert source_hashes(mail, photo) == original_sources
+
     # Replaced original or symlink is rejected rather than leaking an external file.
     (photo / "media/été.jpg").unlink()
     (photo / "media/été.jpg").symlink_to(state / "organisation.sqlite3")

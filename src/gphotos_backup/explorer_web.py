@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import IO, Any
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
+from . import explorer_attachments as attachment_tools
 from .explorer import (
     EXPORT_LIMIT,
     INLINE_MEDIA,
@@ -30,7 +31,22 @@ from .explorer import (
     search_sql,
 )
 from .explorer_labels import label_display
+from .explorer_render import RENDER_CSS, reader_switch
 from .explorer_storage import exact_address, header_addresses, storage_page
+from .explorer_ux import (
+    CSS as UX_CSS,
+)
+from .explorer_ux import (
+    EXPORT_BATCH,
+    MailQuery,
+    contact_page,
+    export_batches,
+    hidden,
+    index_generation,
+    label_tree,
+    selection_all,
+    selection_page,
+)
 
 CSS = (
     "\n:root{color-scheme:light dark;--accent:#3978d6;--border:#"
@@ -79,6 +95,9 @@ CSS = (
     "}td.meta{white-space:normal}main{padding:12px}aside{displa"
     "y:flex;flex-wrap:wrap}header{position:static}}\n"
 )
+
+
+CSS += UX_CSS + attachment_tools.ATTACHMENT_CSS + RENDER_CSS
 
 
 def human_size(size: int) -> str:
@@ -152,12 +171,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header(
             "Content-Security-Policy",
             (
-                "default-src 'none'; style-src 'unsafe-inline'; img-src "
+                f"default-src 'none'; script-src 'sha256-{attachment_tools.csp_hash()}'; "
+                "style-src 'unsafe-inline'; img-src "
                 "'self'; media-src 'self'; form-action 'self'; base-uri "
                 "'none'; frame-ancestors 'none'"
             ),
@@ -181,6 +201,7 @@ class Handler(BaseHTTPRequestHandler):
             for p, label in (
                 ("", "Accueil"),
                 ("mail", "Gmail"),
+                ("attachments", "Pièces jointes"),
                 ("photo", "Photos"),
                 ("takeout", "Takeout"),
                 ("storage", "Stockage"),
@@ -211,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
             status,
         )
 
-    def post_form(self) -> dict[str, list[str]]:
+    def post_form(self, *, max_fields: int = 250) -> dict[str, list[str]]:
         if (
             self.headers.get("Content-Type", "").split(";")[0]
             != "application/x-www-form-urlencoded"
@@ -220,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 < length <= 32768:
             raise ValueError("Formulaire trop volumineux")
-        return parse_qs(self.rfile.read(length).decode(), max_num_fields=250)
+        return parse_qs(self.rfile.read(length).decode(), max_num_fields=max_fields)
 
     def redirect(self, target: str) -> None:
         self.headers_for(303, "text/plain", 0, extra={"Location": target})
@@ -230,7 +251,21 @@ class Handler(BaseHTTPRequestHandler):
             path, q = self.route()
             if path == "":
                 self.home()
-            elif path in {"mail", "photo"}:
+            elif path == "mail":
+                if "mail" not in self.app.roots or one(q, "view") == "table":
+                    self.results("mail", q)
+                else:
+                    self.mail_workspace(q)
+            elif path == "attachments":
+                attachment_tools.page(self, q)
+            elif path == "attachments/preview":
+                attachment_tools.preview(self, q)
+            elif path == "contacts":
+                if "mail" not in self.app.roots:
+                    self.error_page("Archive Gmail non configurée")
+                else:
+                    self.page("Correspondants", contact_page(self.app, q, self.url, human_size))
+            elif path == "photo":
                 self.results(path, q)
             elif path in {"takeout", "storage"}:
                 self.overview(path, q)
@@ -268,14 +303,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             path, _ = self.route()
-            q = self.post_form()
+            q = self.post_form(max_fields=550 if path == "attachments/select" else 250)
             if path == "refresh":
                 threading.Thread(target=self.app.background_rebuild, daemon=True).start()
                 self.redirect(self.url())
             elif path == "organize":
                 kind, key = one(q, "kind"), one(q, "id")
                 self.app.set_tag(kind, key, one(q, "tag"), one(q, "action"))
-                self.redirect(self.url(kind + "/detail", id=key))
+                if kind == "mail" and one(q, "return_workspace") == "1":
+                    params = MailQuery.parse(q).params()
+                    params["open"] = key
+                    self.redirect(self.url("mail", **params) + "#reader")
+                else:
+                    self.redirect(self.url(kind + "/detail", id=key))
+            elif path == "attachments/select":
+                try:
+                    attachment_tools.selection_action(self, q)
+                except ValueError as error:
+                    self.error_page(str(error))
+            elif path == "attachments/export":
+                try:
+                    attachment_tools.export(self, q)
+                except ValueError as error:
+                    self.error_page(str(error))
+            elif path == "selection":
+                try:
+                    self.selection_action(q)
+                except ValueError as error:
+                    self.error_page(str(error))
             elif path == "export":
                 self.export(one(q, "kind"), q.get("ids", []))
             else:
@@ -554,7 +609,293 @@ class Handler(BaseHTTPRequestHandler):
             )
         self.page("Gmail" if kind == "mail" else "Photos", body + "</div></section></div>")
 
+    def mail_workspace(self, q: dict[str, list[str]]) -> None:
+        view = MailQuery.parse(q)
+        generation = index_generation(self.app.index)
+        sql, args = view.sql()
+        with self.app.connection() as db:
+            count = int(
+                db.execute("SELECT count(*) " + sql.split(" ORDER BY ")[0], args).fetchone()[0]
+            )
+            last_page = max(1, (count + PAGE - 1) // PAGE)
+            if view.page > last_page:
+                view = MailQuery.parse(
+                    {
+                        **{k: [str(v)] for k, v in view.params().items()},
+                        "page": [str(last_page)],
+                    }
+                )
+            rows = db.execute(
+                "SELECT t.* " + sql + " LIMIT ? OFFSET ?",
+                [*args, PAGE, (view.page - 1) * PAGE],
+            ).fetchall()
+            file_icons = attachment_tools.icons_for(db, [str(row["id"]) for row in rows])
+            labels = [
+                str(r[0])
+                for r in db.execute("SELECT DISTINCT label FROM mail_label ORDER BY label")
+            ]
+            names, status = label_display(self.app.state, db, LABELS)
+            tags = [
+                str(r[0])
+                for r in db.execute(
+                    "SELECT DISTINCT tag FROM org.tags WHERE kind='mail' ORDER BY tag"
+                )
+            ]
+        if generation != index_generation(self.app.index):
+            raise ValueError("Index actualisé pendant la lecture ; réessayer")
+        revision, selected, stale = self.app.mail_selection.view(generation)
+        busy = self.app.refresh_lock.locked()
+        readonly = stale or busy
+        body = '<div class="mail-workspace"><aside class="mail-pane mail-nav">'
+        body += "<h2>Messagerie</h2>"
+        for label, params in (
+            ("Tous les messages", {}),
+            ("Réception", {"label": "INBOX"}),
+            ("Envoyés", {"label": "SENT"}),
+            ("Favoris locaux", {"favorite": 1}),
+            ("Non lus locaux", {"q": "is:unread"}),
+        ):
+            body += f'<a href="{esc(self.url("mail", **params))}">{label}</a>'
+        body += f'<a href="{esc(self.url("contacts"))}">Correspondants</a>'
+        body += f'<a href="{esc(self.url("attachments"))}">Pièces jointes</a>'
+        body += f'<a href="{esc(self.url("mail", view="table"))}">Vue tableau (ancienne)</a>'
+        body += f"<p><small>{esc(status)}</small></p>"
+        system = set(LABELS) | {
+            "DRAFT",
+            "IMPORTANT",
+            "CHAT",
+            "YELLOW_STAR",
+            "BLUE_STAR",
+            "RED_STAR",
+            "ORANGE_STAR",
+            "GREEN_STAR",
+            "PURPLE_STAR",
+            "RED_BANG",
+            "ORANGE_GUILLEMET",
+            "YELLOW_BANG",
+            "GREEN_CHECK",
+            "BLUE_INFO",
+            "PURPLE_QUESTION",
+            "GREEN_CIRCLE",
+        }
+        for title, keys in (
+            ("Système", [k for k in labels if k in system]),
+            ("Personnels", [k for k in labels if k not in system and k in names]),
+            ("Inconnus", [k for k in labels if k not in system and k not in names]),
+        ):
+            if not keys:
+                continue
+            opened = " open" if title != "Inconnus" or view.label in keys else ""
+            body += f"<details{opened}><summary>{title} ({len(keys)})</summary>"
+            body += label_tree(keys, names, view.label, lambda key: self.url("mail", label=key))
+            body += "</details>"
+        if tags:
+            body += "<h2>Tags locaux</h2>"
+            for tag in tags:
+                body += f'<a href="{esc(self.url("mail", tag=tag))}">{esc(tag)}</a>'
+        body += '</aside><section class="mail-pane mail-list">'
+        scope = {"label": view.label, "tag": view.tag, "favorite": int(view.favorite)}
+        body += f'<form class="mail-search" action="{esc(self.url("mail"))}">'
+        body += hidden(scope)
+        body += (
+            f'<input type="search" name="q" value="{esc(view.query)}" '
+            'placeholder="Mots-clés et filtres" aria-label="Recherche">'
+            '<select name="sort" aria-label="Tri">'
+        )
+        for key, name in (
+            ("date", "Plus récents"),
+            ("old", "Plus anciens"),
+            ("size", "Plus volumineux"),
+            ("name", "Sujet"),
+            ("sender", "Expéditeur"),
+        ):
+            chosen = " selected" if view.sort == key else ""
+            body += f'<option value="{key}"{chosen}>{name}</option>'
+        body += '</select><button class="primary">Rechercher</button></form>'
+        body += view.filter_tools(self.url)
+        attachment_link = self.url(
+            "attachments",
+            mail_q=view.query,
+            mail_label=view.label,
+            mail_tag=view.tag,
+            mail_favorite=int(view.favorite),
+        )
+        body += f'<p><a href="{esc(attachment_link)}">Pièces jointes de cette recherche</a></p>'
+
+        if view.query or view.label or view.tag or view.favorite:
+            active = (
+                names.get(view.label)
+                or view.label
+                or view.tag
+                or ("Favoris locaux" if view.favorite else "Recherche")
+            )
+            body += (
+                f'<p><span class="pill">{esc(active)}</span> '
+                f'<a href="{esc(self.url("mail", sort=view.sort))}">Tout effacer</a></p>'
+            )
+        body += (
+            f"<p><strong>{count:,} résultats</strong> · Page {view.page}/{last_page}</p>"
+            "<small>Ex. from:amazon has:attachment larger:5M before:2025-01-01</small>"
+        )
+        selection_fields = {**view.params(), "generation": generation, "revision": revision}
+        body += '<div class="selection-box">'
+        body += (
+            f"<strong>Sélection enregistrée : {len(selected):,}</strong> · "
+            f"{human_size(sum(selected.values()))}"
+        )
+        if stale:
+            body += '<p class="warning">Index actualisé : vider la sélection obsolète.</p>'
+        body += "<p><small>Sélection de session, effacée à la fermeture.</small></p>"
+        if busy:
+            body += (
+                '<p class="warning">Opération en cours : lecture disponible, sélection gelée.</p>'
+            )
+        if selected and not busy:
+            body += (
+                f'<form class="bar" method="post" action="{esc(self.url("selection"))}">'
+                + hidden(selection_fields)
+                + '<button name="action" value="clear">Vider la sélection</button>'
+            )
+            if not stale:
+                batches = export_batches(selected, EXPORT_LIMIT)
+                body += '<label>Lot ZIP <select name="batch">'
+                for n, keys in enumerate(batches, 1):
+                    size = human_size(sum(selected[key] for key in keys))
+                    text = f"{n}/{len(batches)} · {len(keys)} · {size}"
+                    body += f'<option value="{n}">{text}</option>'
+                body += (
+                    '</select></label><button name="action" value="export">'
+                    "Exporter le lot enregistré</button>"
+                )
+            body += "</form>"
+        body += "</div>"
+        body += f'<form method="post" action="{esc(self.url("selection"))}">' + hidden(
+            selection_fields
+        )
+        if not readonly:
+            body += (
+                '<div class="bar"><button name="action" value="save">'
+                'Enregistrer la page</button><button name="action" value="page">'
+                'Sélectionner la page</button><button name="action" value="all">'
+                f"Remplacer par les {count:,} résultats</button></div>"
+                "<small>Ouvrir un message ou changer de page enregistre les cases cochées. "
+                "Enregistrez avant de changer de filtre ou de section.</small>"
+            )
+        for row in rows:
+            key = str(row["id"])
+            active = ' aria-current="true"' if view.opened == key else ""
+            checked = " checked" if key in selected and not stale else ""
+            disabled = " disabled" if readonly else ""
+            body += hidden({"page_id": key})
+            body += (
+                f'<div class="mail-row"{active}><input type="checkbox" name="ids" '
+                f'value="{esc(key)}" aria-label="Sélectionner"{checked}{disabled}>'
+                f'<div class="mail-row-main">{self.correspondent_link(row["sender"])}'
+            )
+            subject = esc(row["subject"] or "(sans sujet)")
+            if readonly:
+                detail = self.url("mail", **view.params(opened=False), open=key)
+                body += f'<a class="subject-button" href="{esc(detail)}">{subject}</a>'
+            else:
+                body += (
+                    f'<button class="subject-button" name="open_id" value="{esc(key)}">'
+                    f"{subject}</button>"
+                )
+            flags = " · " + file_icons.get(key, "📎") if row["attachments"] else ""
+            flags += " · À vérifier" if row["warning"] else ""
+            body += (
+                f'<small class="mail-row-meta"><span>{esc(row["date"][:10] or "?")}</span>'
+                f"<span>{human_size(row['size'])}{flags}</span></small></div></div>"
+            )
+        body += '<div class="bar">'
+        if view.page > 1:
+            if readonly:
+                previous = {**view.params(), "page": view.page - 1}
+                body += f'<a href="{esc(self.url("mail", **previous))}">Précédent</a>'
+            else:
+                body += '<button name="action" value="prev">Précédent</button>'
+        if view.page < last_page:
+            if readonly:
+                following = {**view.params(), "page": view.page + 1}
+                body += f'<a href="{esc(self.url("mail", **following))}">Suivant</a>'
+            else:
+                body += '<button name="action" value="next">Suivant</button>'
+        body += '</div></form></section><section class="mail-pane mail-reader" id="reader">'
+        if view.opened:
+            try:
+                title, content = self.detail_body("mail", view.opened, view.params())
+                body += f"<h2>{esc(title)}</h2>{content}"
+            except (OSError, sqlite3.Error, ValueError, KeyError, IndexError, OverflowError):
+                body += '<p class="warning">Message indisponible ; vérifier les originaux.</p>'
+        else:
+            body += "<h2>Lecture</h2><p>Choisissez un message dans la liste.</p>"
+        self.page("Gmail", body + "</section></div>")
+
+    def selection_action(self, q: dict[str, list[str]]) -> None:
+        view = MailQuery.parse(q)
+        generation = index_generation(self.app.index)
+        revision = int(one(q, "revision"))
+        action = one(q, "action")
+        opened = one(q, "open_id")
+        if action != "clear" and generation != one(q, "generation"):
+            raise ValueError("Index actualisé ; recharger la page")
+        if not self.app.refresh_lock.acquire(blocking=False):
+            raise ValueError("Indexation en cours ; réessayer après publication")
+        try:
+            if generation != index_generation(self.app.index):
+                raise ValueError("Index actualisé ; recharger la page")
+            if action == "export":
+                actual, selected, stale = self.app.mail_selection.view(generation)
+                if revision != actual or stale:
+                    raise ValueError("Sélection obsolète ; actualiser la page")
+                batches = export_batches(selected, EXPORT_LIMIT)
+                index = int(one(q, "batch")) - 1
+                if not 0 <= index < len(batches):
+                    raise ValueError("Lot inconnu")
+                name = f"gpb-mails-selection-{revision:04d}-lot-{index + 1:03d}.zip"
+                self.export("mail", batches[index], limit=EXPORT_BATCH, filename=name)
+                return
+            if action == "clear":
+                self.app.mail_selection.change(generation, revision, "clear", {}, ())
+            else:
+                if action not in {"save", "page", "all", "prev", "next", ""}:
+                    raise ValueError("Action de sélection inconnue")
+                with self.app.connection() as db:
+                    page = selection_page(db, view, PAGE)
+                    if list(page) != q.get("page_id", []):
+                        raise ValueError("Résultats modifiés ; actualiser la page")
+                    if opened and opened not in page:
+                        raise ValueError("Message hors page")
+                    if not action and not opened:
+                        raise ValueError("Action manquante")
+                    if action == "all":
+                        page = selection_all(db, view)
+                checked = list(page) if action == "page" else q.get("ids", [])
+                mode = "all" if action == "all" else "page"
+                self.app.mail_selection.change(generation, revision, mode, page, checked)
+        finally:
+            self.app.refresh_lock.release()
+        params = view.params()
+        if opened:
+            params["open"] = opened
+        if action in {"prev", "next"}:
+            params["page"] = max(1, view.page + (-1 if action == "prev" else 1))
+        self.redirect(self.url("mail", **params) + ("#reader" if opened else ""))
+
+    def detail_url(self, key: str, context: dict[str, object] | None) -> str:
+        if context is None:
+            return self.url("mail/detail", id=key)
+        return self.url("mail", **{**context, "open": key}) + "#reader"
+
     def detail(self, kind: str, key: str) -> None:
+        title, body = self.detail_body(kind, key)
+        self.page(title, body)
+
+    def detail_body(
+        self, kind: str, key: str, context: dict[str, object] | None = None
+    ) -> tuple[str, str]:
+        back = dict(context or {})
+        back.pop("open", None)
         row = self.app.row(kind, key)
         identity = row["message_id"] if kind == "mail" else key
         with self.app.connection() as db:
@@ -567,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
             ).fetchone()
         body = (
             '<a href="'
-            f"{self.url(kind)}"
+            f"{self.url(kind, **back)}"
             '">← Retour</a><p>'
             f"{esc(row['date'] or 'Date inconnue')}"
             " · "
@@ -585,6 +926,8 @@ class Handler(BaseHTTPRequestHandler):
             f"{esc(key)}"
             '">'
         )
+        if context is not None:
+            form += hidden({**context, "return_workspace": 1})
         body += form + (
             '<button name="action" value="favorite">'
             f"{('Retirer favori' if flags and flags[0] else 'Ajouter favori')}"
@@ -606,8 +949,13 @@ class Handler(BaseHTTPRequestHandler):
         if row["warning"]:
             body += f'<p class="warning">{esc(row["warning"])}</p>'
         if kind == "mail":
+            plain_view: list[str] = []
+            details: list[tuple[str, str, str, str, int, str]] = []
             _, _, safe, parts, warning = mime_parts(
-                mail_bytes(self.app.roots[kind], row["path"], row["sha"], row["size"])
+                mail_bytes(self.app.roots[kind], row["path"], row["sha"], row["size"]),
+                details=details,
+                accept_html_render=True,
+                plain_view=plain_view,
             )
             body += (
                 "<p><strong>De :</strong> "
@@ -620,24 +968,19 @@ class Handler(BaseHTTPRequestHandler):
                 f'<span class="pill">{esc(label_names.get(x, x))}</span>'
                 for x in json.loads(row["labels"])
             )
-            body += (
-                '<p class="muted">HTML neutralisé : images, liens et CSS '
-                "distants désactivés. Libellés observés, pas état Google "
-                "en temps réel.</p>"
-            )
-            body += f'<div class="body">{safe or "(aucun texte affichable)"}</div>'
+            body += reader_switch(safe, plain_view[0], self.app.accept_html_render)
             if warning:
                 body += f'<p class="warning">{esc(warning)}</p>'
             body += "<h2>Pièces jointes</h2>"
             for n, (name, data) in enumerate(parts):
-                body += (
-                    '<p><a href="'
-                    f"{esc(self.url('mail/attachment', id=key, part=n))}"
-                    '">'
-                    f"{esc(name)}"
-                    " · "
-                    f"{human_size(len(data))}"
-                    "</a></p>"
+                mime = details[n][1]
+                body += attachment_tools.card(
+                    name,
+                    mime,
+                    len(data),
+                    self.url("mail/attachment", id=key, part=n),
+                    human_size,
+                    preview_url=self.url("attachments/preview", id=key, part=n),
                 )
             with self.app.connection() as db:
                 related = db.execute(
@@ -657,7 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
             body += "<h2>Conversation archivée</h2>" + "".join(
                 (
                     '<p><a href="'
-                    f"{esc(self.url('mail/detail', id=r[0]))}"
+                    f"{esc(self.detail_url(str(r[0]), context))}"
                     '">'
                     f"{esc(r[1])}"
                     " · "
@@ -667,10 +1010,18 @@ class Handler(BaseHTTPRequestHandler):
                 for r in related
             )
             body += "<h2>Autres versions</h2>" + "".join(
-                (f'<p><a href="{esc(self.url("mail/detail", id=r[0]))}">{esc(r[1])}</a></p>')
+                (f'<p><a href="{esc(self.detail_url(str(r[0]), context))}">{esc(r[1])}</a></p>')
                 for r in versions
             )
-            self.page(row["subject"] or "Message", body)
+            body = (
+                '<div class="mail-detail-workspace">'
+                + body
+                + attachment_tools.preview_dialog()
+                + "</div><script>"
+                + attachment_tools.ATTACHMENT_SCRIPT
+                + "</script>"
+            )
+            return str(row["subject"] or "Message"), body
         else:
             mime = row["mime"]
             url = esc(self.url("photo/preview", id=key))
@@ -696,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
                 '</p><p class="muted">Métadonnées historiques et relations '
                 "Google selon le catalogue disponible.</p>"
             )
-            self.page(row["name"], body)
+            return str(row["name"]), body
 
     def overview(self, path: str, q: dict[str, list[str]]) -> None:
         with self.app.connection() as db:
@@ -790,9 +1141,16 @@ class Handler(BaseHTTPRequestHandler):
                     source.seek(0)
                     self.stream(source, row["size"], "application/octet-stream", row["name"])
 
-    def export(self, kind: str, keys: list[str]) -> None:
+    def export(
+        self,
+        kind: str,
+        keys: list[str],
+        *,
+        limit: int = PAGE,
+        filename: str = "gpb-selection.zip",
+    ) -> None:
         keys = list(dict.fromkeys(keys))
-        if not 0 < len(keys) <= PAGE:
+        if not 0 < len(keys) <= limit:
             raise ValueError("Sélection vide ou trop grande")
         rows = [self.app.row(kind, key) for key in keys]
         if sum(r["size"] for r in rows) > EXPORT_LIMIT:
@@ -841,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
                 z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             size = out.tell()
             out.seek(0)
-            self.stream(out, size, "application/zip", "gpb-selection.zip")
+            self.stream(out, size, "application/zip", filename)
 
 
 def one(q: dict[str, list[str]], key: str) -> str:
