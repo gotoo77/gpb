@@ -304,9 +304,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path, _ = self.route()
             q = self.post_form(max_fields=550 if path == "attachments/select" else 250)
-            if path == "refresh":
-                threading.Thread(target=self.app.background_rebuild, daemon=True).start()
-                self.redirect(self.url())
+            if path in {"refresh", "rebuild"}:
+                full = path == "rebuild"
+                if full and one(q, "confirm") != "1":
+                    self.error_page("Confirmer la reconstruction complète")
+                elif not self.app.start_index_job(full=full):
+                    self.error_page("Indexation ou export en cours ; réessayer après publication")
+                else:
+                    self.redirect(self.url())
             elif path == "organize":
                 kind, key = one(q, "kind"), one(q, "id")
                 self.app.set_tag(kind, key, one(q, "tag"), one(q, "action"))
@@ -346,6 +351,11 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def home(self) -> None:
+        refresh_label = (
+            "Actualiser Gmail (incrémental)"
+            if "mail" in self.app.roots
+            else "Actualiser Photos (reconstruction)"
+        )
         body = (
             '<p class="warning">'
             f"{esc(self.app.status)}"
@@ -353,10 +363,20 @@ class Handler(BaseHTTPRequestHandler):
             'couverture distante.</p><form method="post" action="'
             f"{self.url('refresh')}"
             '"><button class="primary" name="refresh" '
-            'value="1">Actualiser les index</button> <a href="'
+            f'value="1">{refresh_label}</button> <a href="'
             f"{self.url()}"
             '">Relire l&#39;état</a></form>'
+            "<details><summary>Maintenance : reconstruction complète</summary>"
+            "<p>Relit tous les originaux indexables. Cette opération peut être longue.</p>"
+            f'<form method="post" action="{self.url("rebuild")}">'
+            '<label><input type="checkbox" name="confirm" value="1" required> '
+            "Confirmer la reconstruction</label> "
+            "<button>Reconstruire intégralement</button></form></details>"
         )
+        if "mail" in self.app.roots and "photo" in self.app.roots:
+            body += (
+                "<p>Actualiser Gmail ne modifie pas les Photos. Reconstruction pour les Photos.</p>"
+            )
         if self.app.index.exists():
             with self.app.connection() as db:
                 infos = dict(db.execute("SELECT key,value FROM info"))

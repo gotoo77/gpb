@@ -427,96 +427,113 @@ def object_id(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
+MAIL_INDEX_CONTRACT = "1"
+MISSING_LABELS_WARNING = "; Libellés non observés"
+
+
+def mail_catalog_rows(source: sqlite3.Connection) -> Iterator[sqlite3.Row]:
+    """Use the same observation ranking for full and incremental indexing."""
+    rows = source.execute("""
+        SELECT v.message_id,v.sha256,b.size,o.metadata,o.list_metadata,o.observed,
+          ROW_NUMBER() OVER(PARTITION BY v.message_id,v.sha256
+                            ORDER BY o.run_id DESC) AS version_rank,
+          ROW_NUMBER() OVER(PARTITION BY v.message_id
+                            ORDER BY o.run_id DESC) AS latest_rank
+        FROM versions v JOIN objects b ON b.sha256=v.sha256
+        JOIN observations o ON o.message_id=v.message_id AND o.sha256=v.sha256
+        ORDER BY v.message_id,o.run_id DESC
+    """)
+    for row in rows:
+        if row["version_rank"] == 1:
+            yield row
+
+
+def mail_catalog_fields(row: sqlite3.Row) -> tuple[str, str, list[str], str, int, str]:
+    metadata = json.loads(row["metadata"])
+    listing = json.loads(row["list_metadata"])
+    labels = metadata.get("labelIds") or []
+    return (
+        date_iso(metadata.get("internalDate")),
+        str(metadata.get("threadId") or listing.get("threadId") or ""),
+        [str(x) for x in labels if isinstance(x, str)],
+        "" if "labelIds" in metadata else MISSING_LABELS_WARNING,
+        int(row["latest_rank"] == 1),
+        str(row["observed"]),
+    )
+
+
+def index_mail_row(root: Path, target: sqlite3.Connection, row: sqlite3.Row) -> str:
+    sha = str(row["sha256"])
+    path = f"objects/sha256/{sha[:2]}/{sha}.eml"
+    mid = str(row["message_id"])
+    key = object_id(mid, sha)
+    date, thread, labels, label_warning, latest, observed = mail_catalog_fields(row)
+    subject = sender = recipient = text = filenames = warning = ""
+    attachments = 0
+    details: list[tuple[str, str, str, str, int, str]] = []
+    try:
+        msg, text, _, parts, warning = mime_parts(
+            mail_bytes(root, path, sha, row["size"]), details=details
+        )
+        subject, sender, recipient = (text_header(msg, name) for name in ("Subject", "From", "To"))
+        recipient = ", ".join(
+            filter(None, (recipient, text_header(msg, "Cc"), text_header(msg, "Bcc")))
+        )
+        attachments = len(parts)
+        filenames = "\n".join(p[0] for p in parts)
+        if len(text) > INDEX_TEXT_LIMIT:
+            text = text[:INDEX_TEXT_LIMIT]
+            warning += "; Texte indexé partiellement"
+    except (OSError, ValueError, UnicodeError, RecursionError) as error:
+        details.clear()
+        attachments = 0
+        warning = f"EML non indexé ({type(error).__name__})"
+    warning += label_warning
+    cursor = target.execute(
+        "INSERT INTO mail VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            key,
+            mid,
+            sha,
+            path,
+            row["size"],
+            date,
+            sender,
+            recipient,
+            subject,
+            thread,
+            json.dumps(labels),
+            attachments,
+            warning,
+            latest,
+            observed,
+        ),
+    )
+    target.executemany(
+        "INSERT OR IGNORE INTO mail_label VALUES(?,?)", ((key, label) for label in labels)
+    )
+    target.execute(
+        "INSERT INTO mail_fts(rowid,subject,sender,recipient,body,filenames) VALUES(?,?,?,?,?,?)",
+        (cursor.lastrowid, subject, sender, recipient, text, filenames),
+    )
+    target.executemany(
+        "INSERT INTO mail_attachment VALUES(?,?,?,?,?,?,?,?)",
+        ((key, i, *record) for i, record in enumerate(details)),
+    )
+    return warning
+
+
 def index_mail(root: Path, target: sqlite3.Connection) -> None:
     with snapshot(root, "mail") as source:
         account = source.execute("SELECT address FROM account WHERE singleton=1").fetchone()
         target.execute(
             "INSERT INTO info VALUES('mail_account',?)", (account[0] if account else "",)
         )
+        target.execute("INSERT INTO info VALUES('mail_index_contract',?)", (MAIL_INDEX_CONTRACT,))
         total = source.execute("SELECT count(*) FROM versions").fetchone()[0]
         started = time.monotonic()
-        indexed = 0
-        rows = source.execute(
-            "\n            SELECT v.message_id,v.sha256,b.size,o.metadat"
-            "a,o.list_metadata,o.observed,\n              ROW_NUMBER() "
-            "OVER(PARTITION BY v.message_id,v.sha256 ORDER BY o.run_id "
-            "DESC) AS version_rank,\n              ROW_NUMBER() "
-            "OVER(PARTITION BY v.message_id ORDER BY o.run_id DESC) AS "
-            "latest_rank\n            FROM versions v JOIN objects b ON "
-            "b.sha256=v.sha256\n            JOIN observations o ON "
-            "o.message_id=v.message_id AND o.sha256=v.sha256\n          "
-            "  ORDER BY v.message_id,o.run_id DESC\n        "
-        )
-        for row in rows:
-            if row["version_rank"] != 1:
-                continue
-            sha = str(row["sha256"])
-            path = f"objects/sha256/{sha[:2]}/{sha}.eml"
-            mid = str(row["message_id"])
-            key = object_id(mid, sha)
-            metadata = json.loads(row["metadata"])
-            listing = json.loads(row["list_metadata"])
-            labels = metadata.get("labelIds") or []
-            labels = [str(x) for x in labels if isinstance(x, str)]
-            subject = sender = recipient = text = filenames = warning = ""
-            attachments = 0
-            details: list[tuple[str, str, str, str, int, str]] = []
-            try:
-                msg, text, _, parts, warning = mime_parts(
-                    mail_bytes(root, path, sha, row["size"]), details=details
-                )
-                subject, sender, recipient = (
-                    text_header(msg, name) for name in ("Subject", "From", "To")
-                )
-                recipient = ", ".join(
-                    filter(None, (recipient, text_header(msg, "Cc"), text_header(msg, "Bcc")))
-                )
-                attachments = len(parts)
-                filenames = "\n".join(p[0] for p in parts)
-                if len(text) > INDEX_TEXT_LIMIT:
-                    text = text[:INDEX_TEXT_LIMIT]
-                    warning += "; Texte indexé partiellement"
-            except (OSError, ValueError, UnicodeError, RecursionError) as error:
-                details.clear()
-                attachments = 0
-                warning = f"EML non indexé ({type(error).__name__})"
-            if "labelIds" not in metadata:
-                warning += "; Libellés non observés"
-            date = date_iso(metadata.get("internalDate"))
-            thread = str(metadata.get("threadId") or listing.get("threadId") or "")
-            cursor = target.execute(
-                "INSERT INTO mail VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    key,
-                    mid,
-                    sha,
-                    path,
-                    row["size"],
-                    date,
-                    sender,
-                    recipient,
-                    subject,
-                    thread,
-                    json.dumps(labels),
-                    attachments,
-                    warning,
-                    int(row["latest_rank"] == 1),
-                    row["observed"],
-                ),
-            )
-            target.executemany(
-                "INSERT OR IGNORE INTO mail_label VALUES(?,?)", ((key, label) for label in labels)
-            )
-            target.execute(
-                "INSERT INTO mail_fts(rowid,subject,sender,recipient,body,filenames) "
-                "VALUES(?,?,?,?,?,?)",
-                (cursor.lastrowid, subject, sender, recipient, text, filenames),
-            )
-            target.executemany(
-                "INSERT INTO mail_attachment VALUES(?,?,?,?,?,?,?,?)",
-                ((key, i, *record) for i, record in enumerate(details)),
-            )
-            indexed += 1
+        for indexed, row in enumerate(mail_catalog_rows(source), 1):
+            index_mail_row(root, target, row)
             if indexed % 500 == 0 or indexed == total:
                 elapsed = max(0.001, time.monotonic() - started)
                 print(f"Gmail : {indexed}/{total} versions · {indexed / elapsed:.1f}/s", flush=True)
@@ -769,6 +786,9 @@ class Explorer:
         self.org = self.state / "organisation.sqlite3"
         self.token = secrets.token_urlsafe(24)
         self.refresh_lock = threading.Lock()
+        self._job_guard = threading.Lock()
+        self._index_job: threading.Thread | None = None
+        self._closing = False
         self.mail_selection = MailSelection()
         self.attachment_selection = MailSelection()
         self.contact_cache = ContactCache()
@@ -805,8 +825,93 @@ class Explorer:
             yield db
 
     def rebuild(self) -> None:
+        self._index_sync(full=True)
+
+    def refresh(self) -> None:
+        """Refresh under the process lease owned by the Explorer server."""
+        self._index_sync(full=False)
+
+    def _index_sync(self, *, full: bool) -> None:
         if not self.refresh_lock.acquire(blocking=False):
             return
+        try:
+            self._run_index_locked(full=full)
+        finally:
+            self.refresh_lock.release()
+
+    def _run_index_locked(self, *, full: bool) -> None:
+        if full or "mail" not in self.roots or not self.index.exists():
+            self._rebuild_locked()
+            return
+        from .explorer_incremental import _locked_incremental
+
+        started = time.monotonic()
+        before = self.index.stat()
+        self.status = "Actualisation Gmail incrémentale en cours ; ancienne génération accessible"
+        try:
+            report = _locked_incremental(self.state, False)
+        except Exception as error:
+            # A directory fsync can fail after os.replace. Do not claim rollback in that case.
+            try:
+                after = self.index.stat()
+                intact = (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
+            except OSError:
+                intact = False
+            outcome = (
+                "ancienne génération conservée" if intact else "état de publication à vérifier"
+            )
+            self.status = (
+                f"Actualisation Gmail échouée ({type(error).__name__}) ; {outcome}. "
+                "Arrêter Explorer et diagnostiquer avec explorer_incremental --dry-run."
+            )
+            raise
+        state = "Index inchangé" if report["status"] == "unchanged" else "Index Gmail publié"
+        photos = " ; Photos inchangées" if "photo" in self.roots else ""
+        elapsed = time.monotonic() - started
+        self.status = (
+            f"{state} : {report['new_versions']} nouvelles versions, "
+            f"{report['metadata_changed']} métadonnées actualisées, "
+            f"{report['reused_versions']} versions réutilisées, "
+            f"{report['eml_reads']} EML lus ; {elapsed:.3f} s{photos}"
+        )
+        print(self.status, flush=True)
+
+    def start_index_job(self, *, full: bool) -> bool:
+        """Reserve the existing refresh/export lock before starting a worker."""
+        with self._job_guard:
+            if self._closing or not self.refresh_lock.acquire(blocking=False):
+                return False
+            previous_status = self.status
+            try:
+                self.status = "Indexation demandée ; ancienne génération accessible"
+                job = threading.Thread(
+                    target=self._background_index_locked, args=(full,), daemon=False
+                )
+                self._index_job = job
+                job.start()
+            except BaseException:
+                self._index_job = None
+                self.status = previous_status
+                self.refresh_lock.release()
+                raise
+            return True
+
+    def _background_index_locked(self, full: bool) -> None:
+        try:
+            with contextlib.suppress(Exception):
+                self._run_index_locked(full=full)
+        finally:
+            self.refresh_lock.release()
+
+    def finish_index_jobs(self) -> None:
+        """Refuse new work and join the publisher before releasing the process lease."""
+        with self._job_guard:
+            self._closing = True
+            job = self._index_job
+        if job is not None:
+            job.join()
+
+    def _rebuild_locked(self) -> None:
         temp: Path | None = None
         self.status = "Indexation en cours ; ancienne génération conservée"
         try:
@@ -846,7 +951,6 @@ class Explorer:
         finally:
             if temp:
                 temp.unlink(missing_ok=True)
-            self.refresh_lock.release()
 
     def background_rebuild(self) -> None:
         # Status is deliberately free of filenames and personal data.
@@ -975,9 +1079,18 @@ class Explorer:
 
 
 def serve(
-    mail: Path | None, photos: Path | None, state: Path, port: int, refresh: bool = False
+    mail: Path | None,
+    photos: Path | None,
+    state: Path,
+    port: int,
+    refresh: bool = False,
+    *,
+    rebuild: bool = False,
 ) -> None:
     from .explorer_web import ExplorerServer
+
+    if refresh and rebuild:
+        raise ValueError("Choisir --refresh ou --rebuild, pas les deux")
 
     # Hold a single-process lease over the derived state (not source archives).
     check_state_location(state, [root for root in (mail, photos) if root is not None])
@@ -995,13 +1108,25 @@ def serve(
         else:
             with app.connection() as db:
                 previous = db.execute("SELECT value FROM info WHERE key='roots'").fetchone()
-            if refresh or not previous or previous[0] != app.binding:
-                app.background_rebuild()
+            if rebuild:
+                app.rebuild()
+            elif not previous or previous[0] != app.binding:
+                if refresh:
+                    raise ValueError("Racines modifiées : utiliser --rebuild explicitement")
+                # Preserve the existing initialization behavior when adding a root.
+                print("Racines modifiées : construction initiale du nouvel index", flush=True)
+                app.rebuild()
+            elif refresh:
+                app.refresh()
         with ExplorerServer(app, port) as server:
             print(f"GPB Explorer : http://127.0.0.1:{server.server_port}/{app.token}/", flush=True)
             print("Ctrl+C pour quitter. Aucun accès Google.", flush=True)
-            with contextlib.suppress(KeyboardInterrupt):
-                server.serve_forever()
+            try:
+                with contextlib.suppress(KeyboardInterrupt):
+                    server.serve_forever()
+            finally:
+                # The process lease must outlive the background index publisher.
+                app.finish_index_jobs()
 
 
 def main() -> None:
@@ -1010,9 +1135,18 @@ def main() -> None:
     parser.add_argument("--photos-library", type=Path)
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/share/gpb/explorer")
     parser.add_argument("--port", type=int, default=8782)
-    parser.add_argument("--refresh", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--refresh", action="store_true", help="Actualisation Gmail incrémentale")
+    modes.add_argument("--rebuild", action="store_true", help="Reconstruction complète")
     args = parser.parse_args()
-    serve(args.gmail_archive, args.photos_library, args.state_dir, args.port, args.refresh)
+    serve(
+        args.gmail_archive,
+        args.photos_library,
+        args.state_dir,
+        args.port,
+        args.refresh,
+        rebuild=args.rebuild,
+    )
 
 
 if __name__ == "__main__":
