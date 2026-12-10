@@ -69,7 +69,7 @@ La recherche de géolocalisation exploite les valeurs de sidecar disponibles, pa
 Les fichiers dérivés sont hors des racines sources. Snapshot SQLite en lecture seule,
 respect du verrou Gmail et import/reconcile Photos, pas de lecture immutable à chaud.
 En cas de verrou ou d'échec, la dernière génération publiée reste accessible. L'index
-peut être reconstruit avec le bouton Actualiser ou `--refresh`. Ne pas exécuter de mutation
+peut être reconstruit avec la maintenance « Reconstruire intégralement » ou `--rebuild`. Ne pas exécuter de mutation
 Photos non coopérative (Picker, rebuild ou modification manuelle des fichiers) pendant une
 indexation : le protocole de verrouillage unifié relève encore du lot B. Les fichiers
 originaux sont ouverts sans symlinks, sous les racines configurées. Le serveur HTTP est
@@ -181,7 +181,7 @@ strict de Host, Origin, du jeton et de Sec-Fetch-Site reste inchangé.
 ## Gestionnaire de pièces jointes
 
 Après l'installation de cette évolution, arrêter Explorer et le relancer une fois
-avec `--refresh` (ou utiliser Actualiser les index). L'index dérivé est enrichi
+avec `--rebuild` (ou utiliser Reconstruire intégralement). L'index dérivé est enrichi
 sans toucher aux EML ni aux archives Photos, sans requête Google et sans conserver
 les binaires décodés sur disque. La génération précédente est conservée en cas
 d'échec de reconstruction. Avant cette reconstruction, le gestionnaire affiche
@@ -259,7 +259,7 @@ complet ; les images CID ne sont pas incluses. `false` préfère la partie texte
 extrait de HTML si elle manque. La recherche et les originaux ne sont pas modifiés par ce réglage.
 
 La famille Code source couvre les extensions courantes de C/C++, Python, Rust, Java, Shell, etc.
-Après installation, reconstruire une fois l'index (`--refresh`) pour reclasser les pièces jointes
+Après installation, reconstruire une fois l'index (`--rebuild`) pour reclasser les pièces jointes
 existantes. Les fichiers de code ne sont jamais exécutés ni ouverts comme HTML.
 
 Audit agrégé hors ligne, toutes versions indexées et dernières versions distinguées :
@@ -301,3 +301,92 @@ Google, pas de changement de la date d’indexation, de l’organisation locale 
 octets des pièces jointes. Un espace temporaire de l’ordre de la taille de l’index
 est nécessaire. Le module refuse un index non compatible, désynchronisé ou occupé.
 L’indexation incrémentale reste une évolution distincte.
+
+## GPB-INDEX-P01 : actualisation incrémentale Gmail
+
+Après une acquisition Gmail locale, arrêter Explorer et lancer :
+
+```bash
+uv run --no-sync python -m gphotos_backup.explorer_incremental --dry-run
+uv run --no-sync python -m gphotos_backup.explorer_incremental
+```
+
+L'option `--state-dir` désigne un autre état Explorer déjà initialisé. Les racines
+sont relues depuis `roots.json` et contrôlées contre l'index et leurs identités
+sur disque. Aucune requête Google, acquisition ou modification d'EML. Cette
+commande exige le verrou exclusif de l'état Explorer ; elle utilise le snapshot
+SQLite coopératif existant du catalogue Gmail. Dans un état mixte, les tables
+Photos restent inchangées. Depuis P02, le bouton Actualiser et `--refresh` intègrent cette commande.
+
+Le calcul inspecte les métadonnées de toutes les versions et observations du
+catalogue local. Une version est identifiée par la paire message Gmail / SHA-256
+EML, avec le même classement des observations que la reconstruction complète.
+Les nouvelles versions utilisent le même parseur, contrôle de hash, insertion
+FTS et extraction de pièces jointes que la reconstruction. Pour les anciennes
+versions, les rowid FTS et métadonnées MIME sont conservés ; date, fil, libellés,
+avertissement d'absence de libellés, état dernière version et observation sont
+actualisés depuis le catalogue. Une version antérieure redevenue la plus récente
+n'est pas réanalysée. Les changements de classification restent traités par
+`explorer_reclassify`. L'indexation incrémentale n'est pas une vérification des
+EML déjà indexés : elle suppose les objets immuables et un index antérieur sain.
+
+Un catalogue incompatible, incomplet, un changement de compte, une version
+retirée, un EML ancien signalé non indexé ou une classification obsolète font
+échouer l'opération sans publication. Pour les cas nécessitant une reconstruction,
+utiliser `--rebuild` après avoir diagnostiqué l'archive ; aucune reconstruction
+coûteuse ni suppression de ligne n'est déclenchée implicitement. Une erreur de
+lecture/hash d'un nouvel EML annule la publication.
+
+Le contrat logique Gmail est marqué dans `info.mail_index_contract` (valeur `1`)
+lors d'une reconstruction ou d'une publication incrémentale. L'index non versionné
+issu du lot A peut être adopté si son schéma SQLite correspond exactement au
+schéma courant et sa classification est à jour ; aucune preuve rétroactive de
+son contenu n'est créée. Un changement incompatible futur du parseur ou de la
+projection doit changer ce contrat. Les contrats inconnus sont refusés.
+
+En absence de changements : aucune copie de l'index et aucun EML lu ; le fichier
+existant reste identique octet pour octet. `--dry-run` ne lit pas d'EML et ne
+publie rien. En cas de changements : copie SQLite privée, transaction, contrôle
+`quick_check` et comptages, fsync puis remplacement atomique. Les données
+organisationnelles (tags/favoris), les préférences et le cache de libellés ne sont
+pas modifiés. Le champ `indexed_at` indique la publication de la génération,
+pas une actualisation des Photos ou une preuve de couverture distante.
+
+Le rapport JSON détaille `new_versions`, `reused_versions`, `metadata_changed`,
+`eml_reads`, les durées des phases et le statut `dry_run`, `unchanged` ou
+`published`. Le nombre de lectures correspond aux nouvelles versions traitées
+avec succès ; il n'inclut pas les lectures SQLite. Le scan de catalogue reste
+proportionnel à son volume (y compris les observations historiques), et la
+publication à la taille de l'index. Le coût MIME dépend de la taille des nouveaux
+EML. Les timings sur corpus synthétique ne prédisent pas tous les corpus réels.
+Cette optimisation ne change ni l'acquisition Gmail, ni la couverture distante,
+ni les exigences de vérification/restauration avant suppression.
+
+## GPB-INDEX-P02 : actualisation intégrée
+
+Dans l'accueil Explorer, **Actualiser Gmail (incrémental)** utilise P01 sous le verrou
+exclusif déjà détenu par le serveur. Le traitement local reste en arrière-plan ;
+le lien Relire l'état affiche les compteurs (nouvelles versions, métadonnées,
+versions réutilisées, EML lus et durée). L'ancienne génération reste consultable.
+Aucun autre traitement d'index ou export protégé ne peut prendre simultanément le
+verrou de rafraîchissement. À l'arrêt, le serveur attend le traitement déjà engagé
+avant de libérer son verrou de processus. Une reconstruction complète demande une
+confirmation explicite dans Maintenance.
+
+**Changement de sémantique à partir de P02** (remplace les instructions P01 et
+les anciennes mentions de `--refresh` pour une reconstruction Gmail) :
+
+- Démarrage normal : réutilise l'index publié ; construction si absent ou nouvelle racine.
+- `gpb explorer --refresh` : incrémental Gmail, sans appel Google ni relecture des EML
+  inchangés. Dans un état mixte, les Photos ne sont pas actualisées. En Photos seul,
+  Actualiser et `--refresh` effectuent toujours une reconstruction, annoncée comme telle.
+- `gpb explorer --rebuild` : reconstruction complète des sources configurées.
+- Les options sont mutuellement exclusives. En cas d'échec de compatibilité ou
+  de racines modifiées avec `--refresh`, aucune bascule implicite vers le rebuild.
+  Diagnostiquer hors serveur avec `explorer_incremental --dry-run` ; utiliser
+  `--rebuild` si une reconstruction est justifiée.
+
+Le statut détaillé est en mémoire pour l'instance courante. P01 hors serveur et
+la reclassification conservent leurs commandes et leurs verrous. L'actualisation
+incrémentale ne constitue toujours pas une vérification d'intégrité des EML déjà
+indexés. L'indexation incrémentale Photos et l'acquisition distante sont hors scope.

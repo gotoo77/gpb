@@ -159,7 +159,10 @@ def open_explorer(
     photos_library: Annotated[Path | None, typer.Option("--photos-library")] = None,
     state_dir: Annotated[Path | None, typer.Option("--state-dir")] = None,
     port: Annotated[int, typer.Option("--port", min=1024, max=65535)] = 8782,
-    refresh: Annotated[bool, typer.Option("--refresh")] = False,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Actualiser Gmail sans tout relire.")
+    ] = False,
+    rebuild: Annotated[bool, typer.Option("--rebuild", help="Reconstruire tout l'index.")] = False,
 ) -> None:
     """Consulter les archives Gmail et Photos Takeout dans un navigateur local."""
     from .explorer import serve
@@ -174,6 +177,7 @@ def open_explorer(
             state_dir or Path.home() / ".local/share/gpb/explorer",
             port,
             refresh,
+            rebuild=rebuild,
         )
     except (OSError, ValueError, sqlite3.Error) as error:
         typer.echo(f"Explorer: {type(error).__name__}: {error}", err=True)
