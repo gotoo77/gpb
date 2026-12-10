@@ -578,3 +578,53 @@ def test_bounded_refresh_failure_keeps_previous_token(archive, tmp_path, monkeyp
     assert result.exit_code == 1 and json.loads(result.stdout)["status"] == "error"
     assert path.read_bytes() == before and len(calls) == 1
     assert rows(archive, "SELECT count(*) FROM account") == [(0,)]
+
+
+def test_explorer_label_refresh_readonly(archive, tmp_path, monkeypatch):
+    import fcntl
+
+    from gphotos_backup.explorer import Explorer
+    from gphotos_backup.explorer_labels import CACHE, read_cache
+
+    with sqlite3.connect(archive / ".gpb-gmail/catalog.sqlite3") as db:
+        db.execute("INSERT INTO account VALUES(1,?)", (ACCOUNT,))
+    state = tmp_path / "explorer-state"
+    explorer = Explorer(archive, None, state)
+    explorer.rebuild()
+    (state / ".lock").touch(mode=0o600)
+    original_index = explorer.index.read_bytes()
+    original_catalog = (archive / ".gpb-gmail/catalog.sqlite3").read_bytes()
+    calls = []
+    address = ACCOUNT
+
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.host == "gmail.googleapis.com"
+        assert not request.url.params
+        calls.append(request.url.path)
+        if request.url.path.endswith("/profile"):
+            return httpx.Response(200, json={"emailAddress": address})
+        assert request.url.path == "/gmail/v1/users/me/labels"
+        return httpx.Response(200, json={"labels": [{"id": "Label_1", "name": "Famille"}]})
+
+    install(monkeypatch, tmp_path, handler)
+    args = ("labels", "--archive", archive, "--state-dir", state, "--json")
+    result = invoke(*args)
+    assert result.exit_code == 0, result.output
+    assert calls == ["/gmail/v1/users/me/profile", "/gmail/v1/users/me/labels"]
+    assert json.loads(result.output)["messages_downloaded"] == 0
+    cache = read_cache(state, ACCOUNT)
+    assert cache is not None and cache["entries"]["Label_1"]["name"] == "Famille"
+    original_cache = (state / CACHE).read_bytes()
+    address = "other@example.invalid"
+    calls.clear()
+    assert invoke(*args).exit_code != 0
+    assert calls == ["/gmail/v1/users/me/profile"]
+    calls.clear()
+    with (state / ".lock").open("rb") as lease:
+        fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert invoke(*args).exit_code != 0
+    assert calls == []
+    assert (state / CACHE).read_bytes() == original_cache
+    assert explorer.index.read_bytes() == original_index
+    assert (archive / ".gpb-gmail/catalog.sqlite3").read_bytes() == original_catalog

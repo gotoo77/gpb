@@ -199,6 +199,14 @@ class Gmail:
             raise auth.AuthError("invalid_profile")
         return value
 
+    def labels(self) -> dict[str, Any]:
+        """List label identities and names using the existing read-only transport."""
+        return self._get(
+            "https://gmail.googleapis.com/gmail/v1/users/me/labels",
+            {},
+            8 * 1024**2,
+        )
+
     def page(self, token: str | None) -> tuple[list[dict[str, Any]], str | None]:
         params = {"includeSpamTrash": "true", "maxResults": "100"}
         if token is not None:
