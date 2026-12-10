@@ -391,13 +391,29 @@ def status() -> dict[str, object]:
         return {"status": "invalid", "remote_verified": False}
 
 
+def bounded_body(response: httpx.Response, maximum: int) -> bytes:
+    """Identity encoding only: reject compression before invoking any decompressor."""
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise AuthError("content_encoding")
+    length = response.headers.get("content-length")
+    if length is not None and (not length.isdecimal() or int(length) > maximum):
+        raise AuthError("response_too_large")
+    content = bytearray()
+    for block in response.iter_raw(chunk_size=65536):
+        if len(content) + len(block) > maximum:
+            raise AuthError("response_too_large")
+        content.extend(block)
+    return bytes(content)
+
+
 class RefreshRequest:
     """google-auth transport with one POST, fixed host, bounded time and raw grant check."""
 
-    def __init__(self, client: httpx.Client, evidence: str):
+    def __init__(self, client: httpx.Client, evidence: str, *, bounded: bool = False):
         self.client = client
         self.evidence = evidence
         self.called = False
+        self.bounded = bounded
 
     def __call__(
         self,
@@ -410,7 +426,17 @@ class RefreshRequest:
         if self.called or method != "POST" or url != TOKEN_URI:
             raise AuthError("unexpected_request")
         self.called = True
-        response = self.client.post(TOKEN_URI, content=body, headers=headers)
+        if self.bounded:
+            with self.client.stream(
+                "POST",
+                TOKEN_URI,
+                content=body,
+                headers={**(headers or {}), "Accept-Encoding": "identity"},
+            ) as incoming:
+                payload = bounded_body(incoming, 65536)
+                response = httpx.Response(incoming.status_code, content=payload)
+        else:
+            response = self.client.post(TOKEN_URI, content=body, headers=headers)
         if response.status_code != 200:
             raise AuthError("oauth", response.status_code)
         self.evidence = _grant(response.json())
@@ -422,20 +448,40 @@ class RefreshRequest:
         )
 
 
+class AccessToken:
+    """Shared token mechanics. Caller holds Store.lock and suppresses raw diagnostics."""
+
+    def __init__(self, store: Store, *, bounded: bool = False):
+        self.store = store
+        data = store.read("token.json")
+        self.credentials = _credentials(data)
+        self.evidence = data["scope_evidence"]
+        self.bounded = bounded
+
+    def refresh(
+        self,
+        client: httpx.Client,
+        *,
+        before_save: Callable[[], None] = lambda: None,
+    ) -> None:
+        request = RefreshRequest(client, self.evidence, bounded=self.bounded)
+        self.credentials.refresh(request)  # type: ignore[no-untyped-call]
+        self.evidence = request.evidence
+        before_save()
+        self.store.save(_serialize(self.credentials, self.evidence))
+
+
 def check(*, phase: Callable[[int, str], None] = lambda *_: None) -> dict[str, object]:
     with Store() as store, store.lock(), _quiet(), _deadline(45):
         phase(0, "Validation locale (1/4) — token.json")
-        data = store.read("token.json")
-        credentials = _credentials(data)
-        evidence = data["scope_evidence"]
+        access = AccessToken(store)
+        credentials = access.credentials
         with http_client(timeout=HTTP_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             if not credentials.valid:
                 phase(1, "Renouvellement (2/4) — OAuth Google")
-                request = RefreshRequest(client, data["scope_evidence"])
-                credentials.refresh(request)  # type: ignore[no-untyped-call]
-                evidence = request.evidence
-                phase(2, "Stockage privé (3/4) — token.json")
-                store.save(_serialize(credentials, evidence))
+                access.refresh(
+                    client, before_save=lambda: phase(2, "Stockage privé (3/4) — token.json")
+                )
             phase(3, "Vérification (4/4) — GET users/me/profile")
             # Never parse, display or persist the profile response body.
             with client.stream(
@@ -445,7 +491,7 @@ def check(*, phase: Callable[[int, str], None] = lambda *_: None) -> dict[str, o
         if code != 200:
             raise AuthError("http", code)
     phase(4, "Terminé (4/4)")
-    return {"status": "ok", "http_status": code, "scope_evidence": evidence}
+    return {"status": "ok", "http_status": code, "scope_evidence": access.evidence}
 
 
 def logout() -> dict[str, object]:

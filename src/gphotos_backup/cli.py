@@ -23,7 +23,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from . import __version__, gmail_auth
+from . import __version__, gmail_archive, gmail_auth, gmail_sync
 from . import auth as oauth
 from .config import discover, load, write_config
 from .db import Database
@@ -43,7 +43,7 @@ app = typer.Typer(help="Archive locale fiable pour Google Photos.")
 auth_app = typer.Typer(help="Configurer et contrôler l'authentification OAuth.")
 picker_app = typer.Typer(help="Télécharger une sélection explicite via Google Photos Picker.")
 takeout_app = typer.Typer(help="Contrôler, importer et réconcilier des archives Google Takeout.")
-gmail_app = typer.Typer(help="OAuth Gmail local en lecture seule, indépendant de Photos.")
+gmail_app = typer.Typer(help="OAuth et archive API Gmail en lecture seule, indépendants de Photos.")
 app.add_typer(gmail_app, name="gmail")
 app.add_typer(auth_app, name="auth")
 app.add_typer(picker_app, name="picker")
@@ -269,6 +269,117 @@ def gmail_check(
 def gmail_logout(json_output: Annotated[bool, typer.Option("--json")] = False) -> None:
     """Supprimer le token local ; aucune révocation chez Google."""
     _gmail_run(gmail_auth.logout, json_output)
+
+
+def _gmail_archive_run(action: Any, as_json: bool) -> None:
+    try:
+        result = action()
+    except (Exception, KeyboardInterrupt) as error:
+        _emit({"status": "error", "error": gmail_sync.category(error)}, as_json)
+        raise typer.Exit(1) from None
+    _emit(result, as_json)
+    if result["status"] not in {"ok", "complete", "limited"}:
+        raise typer.Exit(130 if result["status"] == "interrupted" else 1)
+
+
+@gmail_app.command("init")
+def gmail_initialize(
+    archive: Annotated[Path, typer.Option("--archive", help="Racine privée absolue hors dépôt.")],
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Créer une archive API Gmail vide, strictement localement."""
+    _gmail_archive_run(lambda: gmail_archive.initialize(archive), json_output)
+
+
+@gmail_app.command("sync")
+def gmail_acquire(
+    archive: Annotated[Path, typer.Option("--archive")],
+    limit: Annotated[int | None, typer.Option("--limit")] = None,
+    all_messages: Annotated[bool, typer.Option("--all")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    progress: Annotated[bool, typer.Option("--progress/--no-progress")] = True,
+) -> None:
+    """Acquérir séquentiellement : choisir --limit N ou --all explicitement."""
+    if (limit is None) == (not all_messages) or (limit is not None and limit <= 0):
+        _emit({"status": "error", "error": "explicit_mode_required"}, json_output)
+        raise typer.Exit(1)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=Console(stderr=True, file=sys.stderr),
+        disable=json_output or not progress,
+    ) as display:
+        task = display.add_task("Préparation archive Gmail", total=limit)
+
+        def update(position: int, total: int | None, phase: str) -> None:
+            display.update(
+                task,
+                completed=position,
+                total=total,
+                description=f"{phase} · position {position}/{total if total is not None else '?'}",
+            )
+
+        _gmail_archive_run(
+            lambda: gmail_sync.synchronize(archive, limit=limit, progress=update), json_output
+        )
+
+
+@gmail_app.command("verify")
+def gmail_verify(
+    archive: Annotated[Path, typer.Option("--archive")],
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    progress: Annotated[bool, typer.Option("--progress/--no-progress")] = True,
+) -> None:
+    """Recalculer tous les SHA-256 et contrôler le catalogue, sans réparation."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=Console(stderr=True, file=sys.stderr),
+        disable=json_output or not progress,
+    ) as display:
+        task = display.add_task("Vérification locale Gmail", total=None)
+
+        def update(position: int, total: int | None, phase: str) -> None:
+            display.update(
+                task,
+                completed=position,
+                total=total,
+                description=f"{phase} · objet {position}/{total}",
+            )
+
+        _gmail_archive_run(lambda: gmail_archive.verify(archive, progress=update), json_output)
+
+
+@gmail_app.command("report")
+def gmail_report(
+    archive: Annotated[Path, typer.Option("--archive")],
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    progress: Annotated[bool, typer.Option("--progress/--no-progress")] = True,
+) -> None:
+    """Résumer localement les volumes et la couverture, sans donnée personnelle."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=Console(stderr=True, file=sys.stderr),
+        disable=json_output or not progress,
+    ) as display:
+        task = display.add_task("Rapport local Gmail", total=4)
+
+        def update(position: int, total: int | None, phase: str) -> None:
+            display.update(
+                task,
+                completed=position,
+                total=total,
+                description=f"{phase} · étape {position}/{total}",
+            )
+
+        _gmail_archive_run(lambda: gmail_archive.report(archive, progress=update), json_output)
 
 
 def _latest_session(db: Database) -> str:
