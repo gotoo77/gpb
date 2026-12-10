@@ -5,7 +5,7 @@ import os
 import shutil
 import sqlite3
 import sys
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -153,6 +153,33 @@ def main(
         typer.echo(ctx.get_help())
 
 
+@app.command("explorer")
+def open_explorer(
+    gmail_archive_path: Annotated[Path | None, typer.Option("--gmail-archive")] = None,
+    photos_library: Annotated[Path | None, typer.Option("--photos-library")] = None,
+    state_dir: Annotated[Path | None, typer.Option("--state-dir")] = None,
+    port: Annotated[int, typer.Option("--port", min=1024, max=65535)] = 8782,
+    refresh: Annotated[bool, typer.Option("--refresh")] = False,
+) -> None:
+    """Consulter les archives Gmail et Photos Takeout dans un navigateur local."""
+    from .explorer import serve
+
+    if photos_library is None:
+        with suppress(FileNotFoundError):
+            photos_library = discover()
+    try:
+        serve(
+            gmail_archive_path,
+            photos_library,
+            state_dir or Path.home() / ".local/share/gpb/explorer",
+            port,
+            refresh,
+        )
+    except (OSError, ValueError, sqlite3.Error) as error:
+        typer.echo(f"Explorer: {type(error).__name__}: {error}", err=True)
+        raise typer.Exit(1) from None
+
+
 @app.command("init")
 def initialize(
     library: Annotated[Path, typer.Option("--library", help="Racine de la bibliothèque locale.")],
@@ -204,6 +231,21 @@ def _gmail_run(action: Any, as_json: bool = False) -> None:
         "logged_out",
     }:
         raise typer.Exit(1)
+
+
+@gmail_app.command("labels")
+def gmail_labels(
+    archive: Annotated[Path, typer.Option("--archive")],
+    state_dir: Annotated[Path | None, typer.Option("--state-dir")] = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Récupérer uniquement les noms de libellés Gmail (readonly)."""
+    from .explorer_labels import refresh_labels
+
+    _gmail_run(
+        lambda: refresh_labels(archive, state_dir or Path.home() / ".local/share/gpb/explorer"),
+        json_output,
+    )
 
 
 @gmail_app.command("login")
