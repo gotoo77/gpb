@@ -1,0 +1,91 @@
+name: RamRun P00-D experiment
+on:
+  push:
+    branches: [exp/ramrun-ci-p00]
+    paths: [.github/workflows/ramrun-ci-p00.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7ac03fddcbacde1049b5b1f6a4712ade7ca387c4
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.10.9'
+          python-version: '3.14.3'
+          enable-cache: true
+      - run: uv sync --locked --dev
+      - name: Paired native pytest, disk versus tmpfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = 7ac03fddcbacde1049b5b1f6a4712ade7ca387c4
+          disk=$(mktemp -d "$RUNNER_TEMP/ramrun.XXXXXXXX")
+          ram=$(mktemp -d /dev/shm/ramrun.XXXXXXXX)
+          test "$(findmnt -n -o FSTYPE -T "$disk")" != tmpfs
+          test "$(findmnt -n -o FSTYPE -T "$ram")" = tmpfs
+          df -hT "$disk" "$ram"
+          free -h
+          uname -a
+          uv --version
+          uv run --no-sync python --version
+          uv run --no-sync python -c 'import sqlite3; print(sqlite3.sqlite_version)'
+          uv run --no-sync python - "$disk" "$ram" <<'PY'
+          import json, os, shutil, statistics, subprocess, sys, time
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          roots = dict(zip('AB', map(Path, sys.argv[1:])))
+          logs = roots['A'] / 'results'
+          logs.mkdir()
+          order = ['BA', 'AB', 'BA', 'AB', 'AB', 'BA']
+          for workload, node, count in [
+              ('single', 'tests/test_explorer_incremental.py::test_unchanged_legacy_without_eml_reads', 1),
+              ('suite', 'tests/test_explorer_incremental.py', 16),
+          ]:
+              pairs = []
+              for i, sequence in enumerate(['AB', *order]):
+                  row = {}
+                  for mode in sequence:
+                      root = roots[mode]
+                      if shutil.disk_usage(root).free < 256 * 1024**2:
+                          raise RuntimeError(f'insufficient storage: {mode}')
+                      tag = f'{workload}-{i}-{mode}'
+                      xml = logs / f'{tag}.xml'
+                      base = root / tag
+                      argv = [sys.executable, '-m', 'pytest', node, '-q',
+                              '--basetemp', str(base), '--junitxml', str(xml)]
+                      start = time.monotonic()
+                      result = subprocess.run(argv, check=False)
+                      elapsed = time.monotonic() - start
+                      print(json.dumps({'workload': workload, 'pair': i, 'mode': mode,
+                                        'seconds': elapsed, 'returncode': result.returncode}), flush=True)
+                      if result.returncode:
+                          raise SystemExit(result.returncode)
+                      cases = ET.parse(xml).findall('.//testcase')
+                      if len(cases) != count or any(len(c.findall('failure') + c.findall('error') + c.findall('skipped')) for c in cases):
+                          raise RuntimeError(f'unexpected test outcome: {tag}')
+                      row[mode] = elapsed
+                      # The test command completed successfully; only remove its private fixture tree.
+                      if base.exists():
+                          shutil.rmtree(base)
+                  if i:
+                      pairs.append(row)
+              a = statistics.median(p['A'] for p in pairs)
+              b = statistics.median(p['B'] for p in pairs)
+              print(json.dumps({'workload': workload, 'pairs': pairs, 'disk_median_s': a,
+                                'ram_median_s': b, 'ratio': a/b,
+                                'paired_ratios': [p['A']/p['B'] for p in pairs]}), flush=True)
+          PY
+          free -h
+          df -hT "$disk" "$ram"
+          git diff --exit-code
+          rmdir "$ram"
